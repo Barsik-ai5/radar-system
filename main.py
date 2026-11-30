@@ -693,7 +693,11 @@ def sync_send_to_channel(region, text, reply_to=None):
     channel_link = f"https://t.me/{bot_info['channel'].replace('@', '')}"
     safe_name = escape(bot_info["name"])
     safe_body = escape_and_truncate(text)
-    final_text = f"{safe_body}\n\n📡 Дозор.ру | {safe_name} - <a href='{channel_link}'>Подписаться</a>"
+    final_text = (
+        f"{safe_body}\n\n📡 Дозор.ру | {safe_name} - <a href='{channel_link}'>Подписаться</a>"
+        "\n🌐 VPN и обход бс - "
+        "<a href='https://t.me/wisekeys_bot?start=partner_liFrxZ0009j4PVmpm9F1hWK08qI'>тык</a>"
+    )
     payload = {
         "chat_id": bot_info["channel"],
         "text": final_text,
