@@ -110,6 +110,28 @@ class Recovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(probe.await_count, 7)
         self.assertIn("нет ответа", main.HEALTH.summary())
 
+    async def test_private_admin_fallback_same_recipient(self):
+        with patch.object(main, "_admin_sender", None), patch.object(main, "ADMIN_BOT_TOKEN", "first"):
+            self.http.side_effect = [SimpleNamespace(status_code=403), SimpleNamespace(status_code=200)]
+            self.assertTrue(main.sync_send_admin_message("test"))
+            self.assertEqual(self.http.call_count, 2)
+            for request in self.http.call_args_list:
+                self.assertEqual(request.kwargs["json"]["chat_id"], "123")
+
+    async def test_admin_unknown_delivery_does_not_retry(self):
+        self.http.side_effect = main.requests.exceptions.ReadTimeout()
+        self.assertIsNone(main.sync_send_admin_message("test"))
+        self.http.assert_called_once()
+
+    async def test_read_only_publisher_probe(self):
+        identity = SimpleNamespace(status_code=200, json=lambda: {"result": {"id": 12, "username": "demo"}})
+        member = SimpleNamespace(status_code=200, json=lambda: {"result": {"can_post_messages": True}})
+        with patch.object(main.requests, "get", side_effect=[identity, member] * 4) as get, patch.object(main, "log_msg") as log:
+            main.check_publishers()
+        self.assertEqual(get.call_count, 8)
+        self.assertEqual(str(log.call_args_list).count("can_post=True"), 4)
+        self.http.assert_not_called()
+
     async def test_reexec(self):
         with patch.object(main, "ADMIN_CHAT_ID", ""), patch("os.execv") as replace, patch.dict(os.environ):
             await main.recover_connection(0)

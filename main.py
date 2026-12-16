@@ -151,24 +151,45 @@ def _enqueue_admin_line(line):
     except asyncio.QueueFull:
         pass
 
+_admin_sender = None
+
+
 def sync_send_admin_message(text):
+    """Retry a rejected DM via another project bot, never change the recipient."""
+    global _admin_sender
     if not ADMIN_CHAT_ID or not ADMIN_BOT_TOKEN:
         return None
-    url = f"https://api.telegram.org/bot{ADMIN_BOT_TOKEN}/sendMessage"
+    private = ADMIN_CHAT_ID.isdecimal() and int(ADMIN_CHAT_ID) > 0
+    tokens = [_admin_sender, ADMIN_BOT_TOKEN]
+    if private:
+        tokens.extend(cfg["token"] for cfg in BOTS_CONFIG.values())
     payload = {"chat_id": ADMIN_CHAT_ID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
-    for _ in range(2):
-        try:
-            resp = requests.post(url, json=payload, timeout=10)
-            if resp.status_code == 200:
-                return True
-            elif resp.status_code == 429:
-                retry_sec = int(resp.json().get("parameters", {}).get("retry_after", 3)) + 1
-                time.sleep(min(retry_sec, 60))
-                continue
-            return None
-        except Exception:
-            return None
+    for token in dict.fromkeys(filter(None, tokens)):
+        sender = next((name for name, cfg in BOTS_CONFIG.items() if token == cfg["token"]), "ADMIN")
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        for attempt in range(2):
+            try:
+                resp = requests.post(url, json=payload, timeout=10)
+                if resp.status_code == 200:
+                    if token != _admin_sender:
+                        log_msg("INFO", "ADMIN", f"Доставка подтверждена через {sender}")
+                    _admin_sender = token
+                    return True
+                status = resp.status_code
+                log_msg("WARN", "ADMIN", f"{sender} HTTP {status}")
+                if status in (401, 403, 404) or (status == 400 and "chat not found" in resp.text.lower()):
+                    break
+                if status == 429 and attempt == 0:
+                    delay = int(resp.json().get("parameters", {}).get("retry_after", 3)) + 1
+                    if 0 < delay <= 60:
+                        time.sleep(delay)
+                        continue
+                return None
+            except Exception as exc:
+                log_msg("WARN", "ADMIN", f"{sender} {type(exc).__name__}")
+                return None
     return None
+
 
 async def admin_notifier_worker():
     if not ADMIN_CHAT_ID:
@@ -1134,6 +1155,26 @@ async def radar_handler(client, message):
                 _pending_snapshot = copy.deepcopy(ACTIVE_ALERTS)
             _state_dirty.set()
 
+def check_publishers():
+    """Verify bot identity and publish permission without sending test posts."""
+    for region, config in BOTS_CONFIG.items():
+        base = f"https://api.telegram.org/bot{config['token']}"
+        try:
+            identity = requests.get(f"{base}/getMe", timeout=8)
+            if identity.status_code != 200:
+                log_msg("WARN", "BOT", f"{region} getMe HTTP {identity.status_code}")
+                continue
+            user = identity.json()["result"]
+            response = requests.get(f"{base}/getChatMember",
+                                    params={"chat_id": config["channel"], "user_id": user["id"]}, timeout=8)
+            member = response.json().get("result") or {}
+            can_post = member.get("status") == "creator" or member.get("can_post_messages") is True
+            log_msg("INFO" if can_post else "WARN", "BOT",
+                    f"{region} @{user['username']} can_post={can_post} HTTP {response.status_code}")
+        except Exception as exc:
+            log_msg("WARN", "BOT", f"{region} {type(exc).__name__}")
+
+
 async def check_model():
     # Metadata only. No user messages or generated posts.
     try:
@@ -1194,6 +1235,7 @@ async def main():
     state_saver_task = asyncio.create_task(state_saver_worker())
     monitor = asyncio.create_task(HEALTH.monitor(app, log_msg, _notify_admin_async, recover_connection))
     model_check = asyncio.create_task(check_model())
+    publisher_check = asyncio.create_task(asyncio.to_thread(check_publishers))
     try:
         if ADMIN_CHAT_ID:
             status = "переподключён" if recovered else "запущен"
@@ -1204,7 +1246,8 @@ async def main():
     finally:
         monitor.cancel()
         model_check.cancel()
-        await asyncio.gather(monitor, model_check, return_exceptions=True)
+        publisher_check.cancel()
+        await asyncio.gather(monitor, model_check, publisher_check, return_exceptions=True)
         if state_saver_task and not state_saver_task.done():
             state_saver_task.cancel()
             try:
