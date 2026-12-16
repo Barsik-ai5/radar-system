@@ -1,4 +1,5 @@
 import os
+import sys
 import copy
 import asyncio
 import requests
@@ -9,6 +10,9 @@ import threading
 from datetime import datetime, timezone
 from html import escape
 from pyrogram import Client, idle
+from pyrogram.errors import FloodWait
+from clearance import is_general_notice, linked_notices
+from connection_health import TelegramHealth
 
 from google import genai
 from google.genai import types
@@ -43,7 +47,7 @@ stats_lock = threading.Lock()
 def log_msg(level, tag, msg):
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     line = f"{timestamp} [{level}] [{tag}] {msg}"
-    print(line)
+    print(line, flush=True)
     if level == "ERROR":
         with stats_lock:
             STATS["errors"] += 1
@@ -65,6 +69,8 @@ if not GEMINI_API_KEY:
 HEARTBEAT_INTERVAL_SEC = int(get_env("HEARTBEAT_INTERVAL_HOURS", "6") or "6") * 3600
 ALERT_TTL_SEC = 43200  # Единый срок жизни активной тревоги для реплая (12 часов)
 
+HEALTH = TelegramHealth()
+MODEL = get_env("GEMINI_MODEL") or "gemini-3.5-flash-lite"
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
 AI_CONFIG = types.GenerateContentConfig(
     safety_settings=[
@@ -220,7 +226,7 @@ async def heartbeat_worker():
                     _pending_snapshot = copy.deepcopy(ACTIVE_ALERTS)
                     _state_dirty.set()
             text = (
-                f"✅ <b>Радар жив (V18.7).</b>\n"
+                f"<b>Radar_AI · отчёт</b>\n{HEALTH.summary()}\n"
                 f"Обработано: {proc}\nОтправлено: {sent}\n"
                 f"Ошибок: {errs}\nАктивных тревог: {active_count}"
             )
@@ -231,7 +237,8 @@ async def heartbeat_worker():
             log_msg("ERROR", "ADMIN", f"Сбой heartbeat: {type(e).__name__}")
 
 # === 5. ХРАНЕНИЕ СОСТОЯНИЯ ТРЕВОГ (РАЗДЕЛЬНО ДЛЯ БПЛА И РАКЕТ) ===
-STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "alerts_state.json")
+LEGACY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "alerts_state.json")
+STATE_FILE = "/app/data/alerts_state.json" if os.path.isdir("/app/data") else LEGACY_FILE
 state_lock = None
 file_write_lock = threading.Lock()
 
@@ -252,12 +259,15 @@ def _sanitize_slot_entry(entry):
     src_id = entry.get("src_msg_id", 0)
     if not isinstance(src_id, int) or isinstance(src_id, bool):
         src_id = 0
-    return {"msg_id": msg_id, "ts": float(ts), "is_general": is_gen, "src_msg_id": src_id}
+    latest = entry.get("latest_id", src_id)
+    return {"msg_id": msg_id, "ts": float(ts), "is_general": is_gen, "src_msg_id": src_id,
+            "source": entry.get("source"), "latest_id": latest if type(latest) is int else src_id}
 
 def _load_alerts_sync():
-    if os.path.exists(STATE_FILE):
+    path = STATE_FILE if os.path.exists(STATE_FILE) else LEGACY_FILE
+    if os.path.exists(path):
         try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if isinstance(data, dict):
                     upgraded = {}
@@ -682,9 +692,9 @@ class AsyncRateLimiter:
 
 ai_rate_limiter = AsyncRateLimiter(15, 60)
 ai_semaphore = asyncio.Semaphore(3)
-app = Client("radar_bot", session_string=SESSION_STRING, api_id=API_ID, api_hash=API_HASH)
+app = Client("radar_bot", in_memory=True, session_string=SESSION_STRING, api_id=API_ID, api_hash=API_HASH)
 
-def sync_send_to_channel(region, text, reply_to=None):
+def sync_send_to_channel(region, text, reply_to=None, require_reply=False):
     bot_info = BOTS_CONFIG.get(region)
     if not bot_info or not bot_info.get("token"):
         log_msg("ERROR", "CONFIG", f"Не задан токен для региона {region}")
@@ -705,7 +715,7 @@ def sync_send_to_channel(region, text, reply_to=None):
         "disable_web_page_preview": True
     }
     if reply_to and isinstance(reply_to, int) and reply_to > 0:
-        payload["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+        payload["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": not require_reply}
 
     for attempt in range(3):
         try:
@@ -781,26 +791,78 @@ async def process_with_ai(text, source, allowed_regions):
         try:
             response = await asyncio.wait_for(
                 ai_client.aio.models.generate_content(
-                    model='gemini-3.5-flash-lite', contents=prompt, config=AI_CONFIG
+                    model=MODEL, contents=prompt, config=AI_CONFIG
                 ),
                 timeout=50.0
             )
-            if not response.text:
-                await asyncio.sleep(2)
-                continue
-            return response.text.strip()
+            if response.text and response.text.strip():
+                return response.text.strip()
+            reason = "пустой ответ"
+            delay = 2
         except asyncio.TimeoutError:
-            await asyncio.sleep(2)
-        except APIError as e:
-            if "429" in str(e) or "quota" in str(e):
-                await asyncio.sleep(30)
-            elif "safety" in str(e):
+            reason, delay = "таймаут", 2
+        except APIError as exc:
+            code = getattr(exc, "code", None)
+            reason = f"{type(exc).__name__} HTTP {code}"
+            if "safety" in str(exc).lower():
+                log_msg("WARN", "AI", "Ответ отклонён фильтром Gemini")
                 return "ИГНОР"
-            else:
-                await asyncio.sleep(3)
-        except Exception:
-            await asyncio.sleep(3)
+            if code in (400, 401, 403, 404):
+                log_msg("ERROR", "AI", f"{MODEL} {reason}. Проверьте модель и доступ.")
+                return None
+            delay = 30 if code == 429 else 3
+        except Exception as exc:
+            reason, delay = type(exc).__name__, 3
+        log_msg("WARN", "AI", f"{MODEL} {attempt + 1}/3 — {reason}")
+        if attempt < 2:
+            await asyncio.sleep(delay)
     return None
+
+
+async def request_review(source, msg_id, regions):
+    labels = ", ".join(regions) or "регион не указан"
+    log_msg("WARN", "REVIEW", f"Отбой требует проверки ({source}/{msg_id}, {labels})")
+    if ADMIN_CHAT_ID:
+        text = (f"⚠️ Проверь отбой вручную · {labels}\n"
+                f"<a href='https://t.me/{source}/{msg_id}'>Открыть сообщение источника</a>\n"
+                "Автоматическая публикация приостановлена для этого сообщения. "
+                "Если отбой подтверждается, опубликуй его ответом на предупреждение.")
+        if not await asyncio.to_thread(sync_send_admin_message, text):
+            log_msg("ERROR", "REVIEW", "Не удалось доставить запрос на проверку.")
+
+
+async def handle_general(message, source, regions, text, key):
+    global _pending_snapshot
+    reply_id = getattr(message, "reply_to_message_id", None) or getattr(message.reply_to_message, "id", None)
+    async with state_lock:
+        targets = linked_notices(text, source, message.id, reply_id, regions, ACTIVE_ALERTS,
+                                 time.time(), ALERT_TTL_SEC)
+        active = [r for r in regions if any(e and 0 <= time.time() - e["ts"] < ALERT_TTL_SEC
+                                           for e in ACTIVE_ALERTS.get(r, {}).values())]
+    if not targets:
+        await request_review(source, message.id, active)
+        return
+    for reg, kind, anchor in targets:
+        sent_key = f"{key}_{reg}"
+        if sent_key in SENT_REGIONS:
+            continue
+        # The reply supplies the scope. Do not invent a region or category in the text.
+        body = "🟢 " + text.lstrip("⚪️🟢✅ ").strip()
+        sent = await asyncio.to_thread(sync_send_to_channel, reg, body, anchor, True)
+        if not sent or sent < 0:
+            log_msg("ERROR", "REVIEW", f"[{reg}] Доставка отбоя не подтверждена. Проверь канал.")
+            continue
+        SENT_REGIONS[sent_key] = time.time()
+        with stats_lock:
+            STATS["sent"] += 1
+        log_msg("INFO", "SEND", f"[{reg}] Отбой опубликован ответом на {anchor}")
+        async with state_lock:
+            entry = ACTIVE_ALERTS[reg].get(kind)
+            if entry and entry["msg_id"] == anchor:
+                ACTIVE_ALERTS[reg][kind] = None
+                _pending_snapshot = copy.deepcopy(ACTIVE_ALERTS)
+                _state_dirty.set()
+
 
 @app.on_message()
 async def radar_handler(client, message):
@@ -811,6 +873,9 @@ async def radar_handler(client, message):
     if username not in SOURCE_ROUTING:
         return
 
+    if HEALTH.last_post is None:
+        log_msg("INFO", "HEALTH", "Получено первое сообщение источника")
+    HEALTH.last_post = time.monotonic()
     now_ts = time.time()
     source_msg_key = f"{message.chat.id}_{message.id}"
     if source_msg_key in PROCESSED_MESSAGES:
@@ -856,6 +921,10 @@ async def radar_handler(client, message):
             return
 
     allowed_regions = SOURCE_ROUTING[username]
+    if is_general_notice(clean_current):
+        async with SOURCE_LOCKS[username]:
+            await handle_general(message, username, allowed_regions, clean_current, source_msg_key)
+        return
     matched_regions = [reg for reg in allowed_regions if is_region_threat_target(text, reg)]
     is_mono_source = (username in MONO_REGION_SOURCES)
 
@@ -882,7 +951,7 @@ async def radar_handler(client, message):
 
         if result is None:
             PROCESSED_MESSAGES.pop(source_msg_key, None)
-            log_msg("ERROR", "AI", f"[{username}] Отказ Gemini API после 3 попыток (MSG_ID: {message.id})")
+            log_msg("ERROR", "AI", f"[{username}] Gemini не вернул результат (MSG_ID: {message.id})")
             return
 
         if is_ignore_text(result):
@@ -955,7 +1024,16 @@ async def radar_handler(client, message):
             text_low = region_text.lower()
             is_missile_type = any(w in text_low for w in ["ракет", "авиац", "баллист"])
             is_uav_type = any(w in text_low for w in ["бпла", "дрон", "беспилот", "фпв", "fpv"])
-            clear_both_slots = is_green and ((not is_missile_type and not is_uav_type) or (is_missile_type and is_uav_type))
+            if is_green:
+                source_low = clean_current.lower()
+                original_missile = any(w in source_low for w in ("ракет", "авиац", "баллист"))
+                original_uav = any(w in source_low for w in ("бпла", "дрон", "беспилот", "фпв", "fpv"))
+                if (is_missile_type == is_uav_type
+                        or (original_missile, original_uav) != (is_missile_type, is_uav_type)
+                        or not POSITIVE_CLEAR_RE.search(clean_current)
+                        or NEGATED_CLEAR_RE.search(clean_current)):
+                    await request_review(username, message.id, [reg])
+                    continue
             alert_slot = "missile" if is_missile_type else "uav"
 
             is_general_alert = is_yellow or (
@@ -974,20 +1052,12 @@ async def radar_handler(client, message):
                     snapshot_slot_ids[s_key] = s_val.get("msg_id") if isinstance(s_val, dict) else None
 
                 if is_green:
-                    if clear_both_slots:
-                        candidates = [
-                            e for e in (reg_state.get("missile"), reg_state.get("uav"))
-                            if isinstance(e, dict) and isinstance(e.get("msg_id"), int) and e["msg_id"] > 0
-                            and (current_ts - e.get("ts", 0) < ALERT_TTL_SEC)
-                        ]
-                        if candidates:
-                            candidates.sort(key=lambda x: x.get("ts", 0), reverse=True)
-                            reply_to = candidates[0]["msg_id"]
-                    else:
-                        target_entry = reg_state.get(alert_slot)
-                        if isinstance(target_entry, dict) and isinstance(target_entry.get("msg_id"), int) and target_entry["msg_id"] > 0:
-                            if current_ts - target_entry.get("ts", 0) < ALERT_TTL_SEC:
-                                reply_to = target_entry["msg_id"]
+                    entry = reg_state.get(alert_slot)
+                    if entry and 0 <= current_ts - entry["ts"] < ALERT_TTL_SEC:
+                        if entry.get("latest_id", entry["src_msg_id"]) >= message.id:
+                            log_msg("WARN", "REVIEW", f"[{reg}] Устаревший отбой пропущен")
+                            continue
+                        reply_to = entry["msg_id"]
 
             loop = asyncio.get_running_loop()
             msg_id = await loop.run_in_executor(None, sync_send_to_channel, reg, region_text, reply_to)
@@ -1005,39 +1075,27 @@ async def radar_handler(client, message):
                 async with state_lock:
                     reg_state = ACTIVE_ALERTS.setdefault(reg, {"uav": None, "missile": None})
                     if is_green:
-                        slots_to_clear = ("missile", "uav") if clear_both_slots else (alert_slot,)
-                        for s_key in slots_to_clear:
-                            cur_slot = reg_state.get(s_key)
-                            if isinstance(cur_slot, dict):
-                                same_anchor = (cur_slot.get("msg_id") == snapshot_slot_ids.get(s_key))
-                                not_newer_src = (cur_slot.get("src_msg_id", 0) <= message.id)
-                                if same_anchor and not_newer_src:
-                                    reg_state[s_key] = None
-                                    state_changed = True
+                        cur_slot = reg_state.get(alert_slot)
+                        if cur_slot and cur_slot["msg_id"] == snapshot_slot_ids[alert_slot]:
+                            reg_state[alert_slot] = None
+                            state_changed = True
                     elif is_red or is_yellow:
                         slots_to_set = ("missile", "uav") if (is_missile_type and is_uav_type) else (alert_slot,)
                         for s_key in slots_to_set:
                             active_entry = reg_state.get(s_key)
                             is_expired = (not active_entry) or (current_ts - active_entry.get("ts", 0) > ALERT_TTL_SEC)
                             has_valid_id = isinstance(active_entry, dict) and isinstance(active_entry.get("msg_id"), int) and active_entry["msg_id"] > 0
-                            not_stale_event = (not isinstance(active_entry, dict)) or (message.id >= active_entry.get("src_msg_id", 0))
-
-                            if (is_expired or not has_valid_id) and not_stale_event:
+                            latest = (active_entry or {}).get("latest_id", (active_entry or {}).get("src_msg_id", 0))
+                            if latest >= message.id:
+                                continue
+                            if is_expired or not has_valid_id or (is_general_alert and not active_entry.get("is_general")):
                                 reg_state[s_key] = {
-                                    "msg_id": msg_id,
-                                    "ts": current_ts,
-                                    "is_general": is_general_alert,
-                                    "src_msg_id": message.id
+                                    "msg_id": msg_id, "ts": current_ts, "is_general": is_general_alert,
+                                    "src_msg_id": message.id, "source": username, "latest_id": message.id
                                 }
-                                state_changed = True
-                            elif is_general_alert and not active_entry.get("is_general", False) and not_stale_event:
-                                reg_state[s_key] = {
-                                    "msg_id": msg_id,
-                                    "ts": current_ts,
-                                    "is_general": True,
-                                    "src_msg_id": message.id
-                                }
-                                state_changed = True
+                            else:
+                                active_entry["latest_id"] = message.id
+                            state_changed = True
 
         if any_send_failed:
             PROCESSED_MESSAGES.pop(source_msg_key, None)
@@ -1076,6 +1134,41 @@ async def radar_handler(client, message):
                 _pending_snapshot = copy.deepcopy(ACTIVE_ALERTS)
             _state_dirty.set()
 
+async def check_model():
+    # Metadata only. No user messages or generated posts.
+    try:
+        await asyncio.wait_for(ai_client.aio.models.get(model=MODEL), 20)
+        log_msg("INFO", "MODEL", f"{MODEL} metadata OK")
+    except Exception as exc:
+        code = getattr(exc, "code", None)
+        log_msg("ERROR" if code in (401, 403, 404) else "WARN", "MODEL",
+                f"{MODEL} metadata {type(exc).__name__} code={code}")
+
+
+async def recover_connection(delay=5):
+    # Replace the process rather than leaving a second Pyrogram consumer running.
+    log_msg("WARN", "HEALTH", f"Перезапуск клиента через {delay} с")
+    if ADMIN_CHAT_ID and not os.getenv("RADAR_RECOVERING"):
+        try:
+            await asyncio.wait_for(asyncio.to_thread(
+                sync_send_admin_message, "⚠️ Radar_AI потерял связь с Telegram. Переподключаюсь."
+            ), 12)
+        except asyncio.TimeoutError:
+            pass
+    await asyncio.sleep(delay)
+    if _pending_snapshot is not None:
+        await asyncio.to_thread(_save_alerts_sync, copy.deepcopy(ACTIVE_ALERTS))
+    os.environ["RADAR_RECOVERING"] = "1"
+    sys.stdout.flush()
+    os.execv(sys.executable, [sys.executable, *sys.argv])
+
+
+async def warm_up():
+    await app.start()
+    async for _ in app.get_dialogs(limit=50):
+        pass
+
+
 async def main():
     global MAIN_LOOP, ADMIN_QUEUE, ACTIVE_ALERTS, state_lock, _state_dirty, SOURCE_LOCKS
     state_lock = asyncio.Lock()
@@ -1084,24 +1177,41 @@ async def main():
     MAIN_LOOP = asyncio.get_running_loop()
     ADMIN_QUEUE = asyncio.Queue(maxsize=200)
     ACTIVE_ALERTS = await MAIN_LOOP.run_in_executor(None, _load_alerts_sync)
-    await app.start()
+    log_msg("INFO", "START", "Radar_AI v19 connecting to Telegram")
+    try:
+        await asyncio.wait_for(warm_up(), timeout=100)
+    except FloodWait as exc:
+        await recover_connection(max(60, int(exc.value) + 1))
+        return
+    except (OSError, asyncio.TimeoutError) as exc:
+        log_msg("WARN", "START", type(exc).__name__)
+        await recover_connection(60)
+        return
+    recovered = os.environ.pop("RADAR_RECOVERING", None)
+    log_msg("INFO", "READY", f"Radar_AI v19 Telegram connected, admin={bool(ADMIN_CHAT_ID)}, persistent={STATE_FILE != LEGACY_FILE}")
     notifier_task = asyncio.create_task(admin_notifier_worker())
     heartbeat_task = asyncio.create_task(heartbeat_worker())
     state_saver_task = asyncio.create_task(state_saver_worker())
-    async for _ in app.get_dialogs(limit=50):
-        pass
-    if ADMIN_CHAT_ID:
-        await MAIN_LOOP.run_in_executor(None, sync_send_admin_message, "✅ <b>Радар (V18.7 Argon Prod) запущен!</b>")
+    monitor = asyncio.create_task(HEALTH.monitor(app, log_msg, _notify_admin_async, recover_connection))
+    model_check = asyncio.create_task(check_model())
     try:
+        if ADMIN_CHAT_ID:
+            status = "переподключён" if recovered else "запущен"
+            sent = await asyncio.to_thread(sync_send_admin_message, f"✅ <b>Radar_AI v19 {status}</b>")
+            if not sent:
+                log_msg("WARN", "ADMIN", "Уведомление о запуске не доставлено")
         await idle()
     finally:
+        monitor.cancel()
+        model_check.cancel()
+        await asyncio.gather(monitor, model_check, return_exceptions=True)
         if state_saver_task and not state_saver_task.done():
             state_saver_task.cancel()
             try:
                 await asyncio.wait_for(state_saver_task, timeout=5.0)
             except (asyncio.CancelledError, Exception):
                 pass
-        if _state_dirty.is_set() and _pending_snapshot is not None:
+        if _pending_snapshot is not None:
             _save_alerts_sync(_pending_snapshot)
         tasks = [t for t in (notifier_task, heartbeat_task) if t and not t.done()]
         for t in tasks:

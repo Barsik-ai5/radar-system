@@ -29,6 +29,34 @@ _MAP_LINK_LABEL = re.compile(
 )
 
 
+
+_DIRECTORY = re.compile(
+    r"\b(?:список|подборка|каталог)\s+(?:(?:отдельных|наших|всех|местных|региональных|городских|резервных)\s+){0,3}"
+    r"(?:телеграм[- ]?)?каналов(?:\s+оповещений)?\s+(?:по\s+)?(?:город|регион|област|район)\w*"
+    r"|(?:существует\s+|есть\s+)?(?:риск|угроза|возможность)\s+блокировки\s+(?:(?:нашего|основного)\s+){0,2}канала"
+    r"|(?:(?:советуем|рекомендуем|просим|обязательно)\s+)?подпи(?:саться|шитесь|сывайтесь)\s+на\s+"
+    r"(?:(?:свой|наш|ваш|свои|свой\s+местный)\s+)?(?:город|регион|район|(?:резервный|запасной|региональный|местный)\s+канал)\b"
+    r"|(?:выберите|найдите)\s+свой\s+(?:город|регион)\s+(?:в\s+списке|ниже)",
+    re.I,
+)
+_FOLLOWUP = re.compile(
+    r"(?:\n|[.!?]\s+)[^\n.!?]{0,100}?(?:[🔴🟢🟡]|\b(?:отбой|отмена|объявлен\w*|действует|сохраняется|тревог\w*|"
+    r"эвакуац\w*|укрыти\w*|меры безопасности|ракетная опасность|опасность по|сводка)\b)", re.I,
+)
+
+
+def _directory_span(visible):
+    """Mask a subscription block without moving the offsets of later entities."""
+    match = _DIRECTORY.search(visible)
+    if not match:
+        return None
+    start = match.start()
+    prefix = visible[:start].rstrip(" \t\r\n⚪️📍📡📢📌👇👉🔗➡❗‼|—–-")
+    start = len(prefix) if re.search(r"\w", prefix) else 0
+    following = _FOLLOWUP.search(visible, match.end())
+    return start, following.start() + 1 if following else len(visible)
+
+
 def is_map_announcement(text: str) -> bool:
     return bool(_MAP_HEADING.match(text.translate(dict.fromkeys(map(ord, _INVISIBLE)))))
 
@@ -38,6 +66,10 @@ def mask_map_promotion(text: str, links=()) -> str:
     positions = [i for i, char in enumerate(text) if char not in _INVISIBLE]
     visible = "".join(text[i] for i in positions)
     spans = [(positions[m.start()], positions[m.end() - 1] + 1) for m in _MAP_PROMO.finditer(visible)]
+    directory = _directory_span(visible)
+    if directory:
+        start, stop = directory
+        spans.append((positions[start], positions[stop - 1] + 1))
     for start, end, url in links:
         if re.fullmatch(_MAP_URL, url.strip(), re.IGNORECASE) and _MAP_LINK_LABEL.fullmatch(text[start:end].strip()):
             spans.append((start, end))
